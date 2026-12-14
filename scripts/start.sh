@@ -34,6 +34,7 @@ paths = [Path(name) for name in (
     'frontend/index.html', 'frontend/vite.config.js',
     'pptx_runtime/package.json', 'pptx_runtime/package-lock.json', 'pptx_runtime/render.cjs',
 )]
+paths += [Path('sandbox') / name for name in ('Dockerfile', 'broker.py', 'execute.py')]
 paths += [p.relative_to(source) for p in (source / 'src').rglob('*.py') if '__pycache__' not in p.parts]
 paths += [p.relative_to(source) for p in (source / 'frontend/src').rglob('*') if p.is_file()]
 paths += [p.relative_to(source) for p in (source / 'certs').glob('*.crt')]
@@ -57,6 +58,7 @@ PY
   rm "$context_dir/BUILD_FINGERPRINT"
   (
     cd "$context_dir"
+    docker build --tag finmodel-research-sandbox:0.2.0 ./sandbox
     docker build --tag finmodel-audit:0.2.0 --build-arg "BUILD_SOURCE_SHA256=$build_fingerprint" .
   )
 fi

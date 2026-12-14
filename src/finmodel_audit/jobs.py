@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import fcntl
 from pathlib import Path
 import os
 from typing import Any
 import uuid
 
-from sqlalchemy import Boolean, DateTime, Integer, String, Text, create_engine, event, select, text, update
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Index, Integer, String, Text, create_engine, event, select, text, update
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 
@@ -47,6 +47,15 @@ class Job(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class ResearchInput(Base):
+    """The original assignment and versioned supporting books for one audit."""
+    __tablename__ = "research_inputs"
+
+    job_id: Mapped[str] = mapped_column(ForeignKey("jobs.id"), primary_key=True)
+    goal: Mapped[str] = mapped_column(Text)
+    attachments: Mapped[list[dict]] = mapped_column(JSON)
+
+
 class WorkerHeartbeat(Base):
     __tablename__ = "worker_heartbeat"
 
@@ -54,6 +63,27 @@ class WorkerHeartbeat(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     active_job_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     state: Mapped[str] = mapped_column(String(20), default="idle")
+
+
+class ChatConflict(ValueError):
+    """The question cannot be processed in the current conversation state."""
+
+
+class ReportChatTurn(Base):
+    __tablename__ = "report_chat_turns"
+    __table_args__ = (Index("ix_report_chat_job_created", "job_id", "created_at"),)
+
+    job_id: Mapped[str] = mapped_column(ForeignKey("jobs.id"), primary_key=True)
+    request_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    question: Mapped[str] = mapped_column(Text)
+    answer: Mapped[str | None] = mapped_column(Text)
+    evidence: Mapped[list[dict]] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    lease: Mapped[str | None] = mapped_column(String(36))
+
+    def as_pair(self) -> dict[str, Any]:
+        return {"request_id": self.request_id, "question": self.question, "answer": self.answer,
+                "evidence": self.evidence, "created_at": iso(self.created_at)}
 
 
 def job_dict(job: Job) -> dict[str, Any]:
@@ -101,7 +131,7 @@ class JobStore:
         self.sessions = sessionmaker(self.engine, expire_on_commit=False)
 
     def create(self, *, job_id: str | None = None, filename: str, size_bytes: int,
-               sha256: str, mode: str) -> dict[str, Any]:
+               sha256: str, mode: str, research_input: dict | None = None) -> dict[str, Any]:
         if mode not in {"local", "gigachat"}:
             raise ValueError("Unsupported analysis mode")
         identifier = str(uuid.UUID(job_id)) if job_id else str(uuid.uuid4())
@@ -109,7 +139,17 @@ class JobStore:
             job = Job(id=identifier, filename=filename, size_bytes=size_bytes, sha256=sha256, mode=mode)
             session.add(job)
             session.flush()
+            if research_input is not None:
+                session.add(ResearchInput(job_id=identifier, goal=research_input["goal"],
+                                          attachments=research_input["attachments"]))
             return job_dict(job)
+
+    def research_input(self, job_id: str) -> dict | None:
+        with self.sessions() as session:
+            assignment = session.get(ResearchInput, job_id)
+            if assignment is not None:
+                return {"goal": assignment.goal, "attachments": assignment.attachments}
+            return None
 
     def get(self, job_id: str) -> dict[str, Any] | None:
         with self.sessions() as session:
@@ -120,6 +160,67 @@ class JobStore:
         with self.sessions() as session:
             jobs = session.scalars(select(Job).order_by(Job.created_at.desc(), Job.id.desc()).limit(limit))
             return [job_dict(job) for job in jobs]
+
+    def chat_history(self, job_id: str, *, limit: int | None = None) -> list[dict[str, Any]]:
+        with self.sessions() as session:
+            rows = select(ReportChatTurn).where(
+                ReportChatTurn.job_id == job_id, ReportChatTurn.answer.is_not(None),
+            ).order_by(ReportChatTurn.created_at.desc(), ReportChatTurn.request_id.desc()).limit(limit)
+            return [turn.as_pair() for turn in reversed(session.scalars(rows).all())]
+
+    def begin_chat(self, job_id: str, request_id: str, question: str) -> tuple[str | None, dict | None]:
+        """Reserve one turn, serialize questions per job, and replay a committed answer on retry."""
+        with self.sessions.begin() as session:
+            if self.engine.dialect.name == "sqlite":
+                # SQLite ignores FOR UPDATE. Take its write lock before checking for an active turn.
+                session.execute(text("BEGIN IMMEDIATE"))
+            status = session.scalar(select(Job.status).where(Job.id == job_id).with_for_update())
+            if status is None:
+                raise KeyError(job_id)
+            if status != "completed":
+                raise ChatConflict("Вопросы доступны после завершения анализа.")
+
+            turn = session.get(ReportChatTurn, (job_id, request_id), with_for_update=True)
+            if turn is not None:
+                if turn.question != question:
+                    raise ChatConflict("Этот идентификатор уже использован для другого вопроса.")
+                if turn.answer is not None:
+                    return None, turn.as_pair()
+
+            now = utcnow()
+            pending = (ReportChatTurn.job_id == job_id, ReportChatTurn.lease.is_not(None))
+            # Fence off a crashed endpoint. An old owner cannot commit after the lease is released.
+            session.execute(update(ReportChatTurn).where(
+                *pending, ReportChatTurn.created_at < now - timedelta(minutes=15),
+            ).values(lease=None).execution_options(synchronize_session=False))
+            if session.scalar(select(ReportChatTurn.request_id).where(*pending).limit(1)) is not None:
+                raise ChatConflict("По этому отчёту уже обрабатывается вопрос. Повторите отправку позже.")
+            if turn is None:
+                turn = ReportChatTurn(job_id=job_id, request_id=request_id, question=question)
+                session.add(turn)
+            turn.created_at = now
+            turn.lease = str(uuid.uuid4())
+            return turn.lease, None
+
+    def finish_chat(self, job_id: str, request_id: str, lease: str, result: dict) -> dict:
+        with self.sessions.begin() as session:
+            updated = session.execute(update(ReportChatTurn).where(
+                ReportChatTurn.job_id == job_id, ReportChatTurn.request_id == request_id,
+                ReportChatTurn.lease == lease,
+            ).values(answer=result["answer"], evidence=result["evidence"], lease=None))
+            if updated.rowcount != 1:
+                raise ChatConflict("Обработка этого вопроса уже завершена или начата повторно.")
+            if result.get("report_revision", 0) > result.get("previous_revision", 0):
+                session.execute(update(Job).where(Job.id == job_id, Job.stage == "partial_report").values(
+                    stage="completed", updated_at=utcnow()))
+            return session.get(ReportChatTurn, (job_id, request_id)).as_pair()
+
+    def abort_chat(self, job_id: str, request_id: str, lease: str) -> None:
+        with self.sessions.begin() as session:
+            session.execute(update(ReportChatTurn).where(
+                ReportChatTurn.job_id == job_id, ReportChatTurn.request_id == request_id,
+                ReportChatTurn.lease == lease,
+            ).values(lease=None))
 
     def claim(self) -> dict[str, Any] | None:
         """Conditional UPDATE prevents two workers from claiming the same task."""
@@ -174,7 +275,7 @@ class JobStore:
             session.expire_all()
             return job_dict(session.get(Job, job_id))
 
-    def finish(self, job_id: str, status: str, *, error: str | None = None) -> None:
+    def finish(self, job_id: str, status: str, *, error: str | None = None, partial_report: bool = False) -> None:
         if status not in {"completed", "failed", "cancelled", "queued"}:
             raise ValueError("Invalid final job status")
         with self.sessions.begin() as session:
@@ -184,6 +285,8 @@ class JobStore:
                       "finished_at": None if status == "queued" else utcnow()}
             if status == "completed":
                 values["progress"] = 100
+                if partial_report:
+                    values["stage"] = "partial_report"
             session.execute(update(Job).where(
                 Job.id == job_id, Job.status == "running", Job.cancel_requested.is_(False)).values(**values))
             session.execute(update(Job).where(

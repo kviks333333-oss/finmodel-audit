@@ -57,7 +57,7 @@ def safe_error(exc: Exception) -> str:
     """Never persist an exception's raw text, response body, DSN or credentials."""
     if isinstance(exc, StorageError):
         return "Ошибка доступа к файлам или проверке их целостности. Исходник не прошёл проверку либо хранилище недоступно."
-    if type(exc).__name__ in {"GigaChatError", "AnalysisError"}:
+    if type(exc).__name__ in {"GigaChatError", "ProviderError", "AnalysisError"}:
         return "Анализ не завершён. Проверьте настройки провайдера, сеть и доступность модели, затем повторите задачу."
     return "Анализ не завершён из-за внутренней ошибки. Задачу можно повторить с сохранённых этапов."
 
@@ -127,11 +127,25 @@ class Worker:
             path = self.storage.source_path(job_id, job["sha256"])
             output_dir = self.storage.output_dir(job_id)
             pipeline = self.pipeline
+            client = None
+            options = {}
             if pipeline is None:
-                from .pipeline import run_analysis
-                pipeline = run_analysis
-            report = pipeline(path, output_dir, client=None, on_progress=progress,
-                              resume=True, cancel_check=cancelled, mode=job["mode"])
+                assignment = self.store.research_input(job_id)
+                if job["mode"] == "gigachat":
+                    from .gigachat import GigaChatClient, load_env_file
+                    load_env_file(os.environ.get("FINMODEL_ENV_FILE", ".env"))
+                    client = GigaChatClient(request_lock_dir=self.storage.root)
+                if assignment is not None and job["mode"] == "gigachat":
+                    from .autonomous import run_autonomous
+                    pipeline = run_autonomous
+                    options = {"goal": assignment["goal"], "attachments": self.storage.attachments_for(job_id, assignment)}
+                else:
+                    from .pipeline import run_analysis
+                    pipeline = run_analysis
+            if not options:
+                options["mode"] = job["mode"]
+            report = pipeline(path, output_dir, client=client, on_progress=progress,
+                              resume=True, cancel_check=cancelled, **options)
             # The worker independently enforces the source-preservation contract.
             self.storage.source_path(job_id, job["sha256"])
             if cancelled():
@@ -148,7 +162,8 @@ class Worker:
             atomic_write(output_dir / "report.html", render_html(report).encode("utf-8"))
             self.storage.publish_reports(job_id)
             self.storage.source_path(job_id, job["sha256"])
-            self.store.finish(job_id, "completed")
+            partial = report.get("research", {}).get("completion") == "partial"
+            self.store.finish(job_id, "completed", partial_report=partial)
             logger.info("Job %s completed", job_id)
         except Exception as exc:
             if self.store.cancel_requested(job_id):

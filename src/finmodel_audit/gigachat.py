@@ -6,18 +6,21 @@ environment; neither HTTP bodies nor low-level exceptions enter error messages.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
-from http.client import HTTPException
+from http.client import HTTPException, HTTPSConnection
 import math
 import os
 from pathlib import Path
 import re
+import select
 import ssl
 import threading
 import time
 from typing import Any, Literal
 from urllib import error, parse, request
 import uuid
+import weakref
 
 
 API_BASE_URL = "https://api.giga.chat/v1"
@@ -128,6 +131,76 @@ class _NoRedirect(request.HTTPRedirectHandler):
         return None
 
 
+class _GigaChatConnection(HTTPSConnection):
+    def connect(self):
+        """Retry a timed-out TCP/TLS handshake before any API payload is sent."""
+        timeout = self.timeout
+        deadline = time.monotonic() + timeout
+        try:
+            # Only retry the handshake, before an HTTP request can have been sent.
+            # Do not let a single stalled handshake consume the inference timeout.
+            for window in (2, 2, 2, 3, 3, 4, 4, 5, 6, 8):
+                self.timeout = min(window, deadline - time.monotonic())
+                if self.timeout <= 0:
+                    break
+                try:
+                    super().connect()
+                except TimeoutError:
+                    if self.sock is not None:
+                        self.sock.close()
+                        self.sock = None
+                    continue
+                self.sock.settimeout(timeout)
+                return
+            raise TimeoutError("GigaChat connection timed out.")
+        finally:
+            self.timeout = timeout
+
+
+class _GigaChatHTTPSHandler(request.HTTPSHandler):
+    """Keep one verified API connection per locked client, separate from OAuth."""
+
+    _connection = None
+    _last_request = 0.0
+
+    def close(self):
+        connection, self._connection = self._connection, None
+        if connection is not None:
+            connection.close()
+
+    def https_open(self, req):
+        if (req.has_proxy() or getattr(req, "_tunnel_host", None)
+                or not req.full_url.startswith(API_BASE_URL + "/")
+                or req.host != parse.urlsplit(API_BASE_URL).netloc):
+            return self.do_open(_GigaChatConnection, req, context=self._context)
+        conn = self._connection
+        if conn is not None:
+            # A readable idle socket may contain an EOF. Replace it before sending.
+            try:
+                stale = (conn.sock is None or time.monotonic() - self._last_request > 20
+                         or select.select([conn.sock], [], [], 0)[0])
+            except (OSError, ValueError):
+                stale = True
+            if stale:
+                self.close()
+                conn = None
+        if conn is None:
+            conn = _GigaChatConnection(req.host, timeout=req.timeout, context=self._context)
+        self._connection = conn
+        try:
+            conn.request(req.get_method(), req.selector, req.data, dict(req.header_items()))
+            response = conn.getresponse()
+        except Exception:
+            self.close()
+            # A failed POST may already be billable. Never resend it here.
+            raise
+        response.url, response.msg = req.get_full_url(), response.reason
+        self._last_request = time.monotonic()
+        if response.will_close or response.status != 200:
+            self.close()
+        return response
+
+
 class GigaChatClient:
     """Synchronous client; calls on one instance are serialized.
 
@@ -146,6 +219,7 @@ class GigaChatClient:
         timeout: float = 120.0,
         ca_bundle: str | os.PathLike[str] | None = None,
         base_url: str | None = None,
+        request_lock_dir: Path | None = None,
     ) -> None:
         credentials = os.environ.get("GIGACHAT_CREDENTIALS", "").strip()
         if credentials.startswith("Basic "):
@@ -175,6 +249,7 @@ class GigaChatClient:
         self._access_token = ""
         self._expires_at = 0.0
         self._lock = threading.RLock()
+        self._request_lock_dir = request_lock_dir
         ca_file = ca_bundle or os.environ.get("GIGACHAT_CA_BUNDLE") or None
         try:
             self._ssl_context = ssl.create_default_context()
@@ -183,9 +258,9 @@ class GigaChatClient:
             # Explicitly keep both checks, even if the platform default changes.
             self._ssl_context.verify_mode = ssl.CERT_REQUIRED
             self._ssl_context.check_hostname = True
-            self._opener = request.build_opener(
-                request.HTTPSHandler(context=self._ssl_context), _NoRedirect()
-            )
+            self._handler = _GigaChatHTTPSHandler(context=self._ssl_context)
+            self._opener = request.build_opener(self._handler, _NoRedirect())
+            weakref.finalize(self, self._handler.close)
         except (OSError, ValueError, TypeError):
             raise GigaChatError(
                 "Cannot configure verified TLS. Check GIGACHAT_CA_BUNDLE."
@@ -204,15 +279,18 @@ class GigaChatClient:
             with self._opener.open(req, timeout=self.timeout) as response:
                 body = response.read(_MAX_RESPONSE_BYTES + 1)
         except error.HTTPError as exc:
+            self._handler.close()
             status = exc.code if isinstance(exc.code, int) else None
             exc.close()
             message = f"GigaChat HTTP error {status}." if status else "GigaChat HTTP error."
             raise GigaChatError(message, status=status) from None
         except (error.URLError, OSError, ValueError, HTTPException):
+            self._handler.close()
             raise GigaChatError(
                 "GigaChat connection failed. Check the network and trusted TLS certificates."
             ) from None
         if len(body) > _MAX_RESPONSE_BYTES:
+            self._handler.close()
             raise GigaChatError("GigaChat response exceeds the client size limit.")
         try:
             payload = json.loads(body)
@@ -284,6 +362,17 @@ class GigaChatClient:
                          "Authorization": "Bearer " + token}, data=data,
             )
 
+    @contextmanager
+    def _chat_slot(self):
+        """Share one in-flight model request between service API and worker."""
+        if self._request_lock_dir is None:
+            yield
+            return
+        import fcntl
+        with (self._request_lock_dir / ".gigachat-request.lock").open("a+b") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            yield
+
     def chat(
         self,
         messages: list[dict[str, Any]],
@@ -323,7 +412,7 @@ class GigaChatClient:
             data = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
         except (TypeError, ValueError, UnicodeError):
             raise GigaChatError("The chat request is not valid JSON.") from None
-        with self._lock:
+        with self._lock, self._chat_slot():
             token = self._get_access_token()
             result = self._request_json(
                 self.base_url + "/chat/completions",

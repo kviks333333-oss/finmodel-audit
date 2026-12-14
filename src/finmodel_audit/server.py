@@ -5,11 +5,13 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import tempfile
-from typing import Any
+from threading import Lock
+from typing import Annotated, Any
 from urllib.parse import urlsplit
 import uuid
 from zipfile import BadZipFile, ZipFile
@@ -17,17 +19,21 @@ from zipfile import BadZipFile, ZipFile
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, StringConstraints
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .jobs import JobStore
-from .storage import LocalStorage, StorageError, make_storage
+from .gigachat import GigaChatClient, GigaChatError
+from .jobs import ChatConflict, JobStore
+from .providers import ProviderError
+from .storage import LocalStorage, StorageError, atomic_write, make_storage
 from .workbook import WorkbookReadError, load_workbook
 
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 MAX_REQUEST_BYTES = MAX_UPLOAD_BYTES + 1024 * 1024
+logger = logging.getLogger(__name__)
 
 
 class RequestTooLarge(HTTPException):
@@ -100,6 +106,48 @@ def _job_or_404(store: JobStore, job_id: str) -> dict[str, Any]:
     return job
 
 
+class ReportQuestion(BaseModel):
+    request_id: uuid.UUID
+    question: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+
+
+def _completed_job(request: Request, job_id: str) -> dict[str, Any]:
+    job = _job_or_404(request.app.state.jobs, job_id)
+    if job["status"] != "completed":
+        raise HTTPException(409, "Отчёт будет доступен после завершения анализа.")
+    return job
+
+
+def _saved_report(storage: LocalStorage, job_id: str) -> dict:
+    path = storage.report_path(job_id, "json")
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        raise HTTPException(503, "Сохранённый отчёт недоступен.") from None
+    if not isinstance(report, dict):
+        raise HTTPException(503, "Сохранённый отчёт недоступен.")
+    if report.get("engine") == "deepagents":
+        from .research_report import published_purpose_view
+        return published_purpose_view(report)
+    return report
+
+
+def _report_revision(storage: LocalStorage, job_id: str, revision: int | None) -> dict:
+    original = _saved_report(storage, job_id)
+    if original.get("engine") != "deepagents":
+        if revision not in (None, 1):
+            raise HTTPException(404, "Редакция отсутствует.")
+        return original
+    from .research_report import read_publication
+    updated = read_publication(storage.output_dir(job_id), revision=revision)
+    if updated is None:
+        if revision not in (None, 1):
+            raise HTTPException(404, "Редакция отсутствует.")
+        return original
+    return {**original, **updated, **{key: original[key] for key in
+            ("job_id", "source", "source_sha256", "source_unchanged", "engine", "usage", "provider") if key in original}}
+
+
 def create_app(*, data_dir: Path | str | None = None, database_url: str | None = None,
                store: JobStore | None = None, storage: LocalStorage | None = None,
                allowed_hosts: list[str] | None = None, frontend_dir: Path | str | None = None,
@@ -112,6 +160,7 @@ def create_app(*, data_dir: Path | str | None = None, database_url: str | None =
         directory = Path(data_dir or os.environ.get("DATA_DIR", ".data")).resolve()
         application.state.jobs = store or JobStore(database_url, data_dir=directory)
         application.state.storage = storage or make_storage(directory)
+        application.state.chat_slot = Lock()
         try:
             yield
         finally:
@@ -153,6 +202,10 @@ def create_app(*, data_dir: Path | str | None = None, database_url: str | None =
     async def database_error(request: Request, exc: SQLAlchemyError):
         return JSONResponse({"detail": "Хранилище задач временно недоступно."}, 503)
 
+    @application.exception_handler(ChatConflict)
+    async def chat_conflict(request: Request, exc: ChatConflict):
+        return JSONResponse({"detail": str(exc)}, 409)
+
     @application.get("/api/health")
     def health(request: Request):
         return {"status": "ok", "provider": {"name": "gigachat", "configured": bool(
@@ -165,36 +218,54 @@ def create_app(*, data_dir: Path | str | None = None, database_url: str | None =
         return {"jobs": request.app.state.jobs.list(limit=limit)}
 
     @application.post("/api/jobs", status_code=202)
-    async def upload_job(request: Request, file: UploadFile = File(...), mode: str = Form(default="gigachat")):
+    async def upload_job(request: Request, file: UploadFile = File(...), mode: str = Form(default="gigachat"),
+                         goal: str = Form(default="", max_length=2000),
+                         attachments: list[UploadFile] | None = File(default=None)):
         if mode not in {"local", "gigachat"}:
             raise HTTPException(422, "Режим должен быть gigachat или local.")
         if mode == "gigachat" and not os.environ.get("GIGACHAT_CREDENTIALS", "").strip():
             raise HTTPException(503, "GigaChat не настроен. Добавьте ключ в локальную конфигурацию сервиса.")
-        filename = Path((file.filename or "").replace("\\", "/")).name
-        filename = re.sub(r"[\x00-\x1f\x7f]", "_", filename)[:240]
-        if not filename.lower().endswith(".xlsx"):
-            raise HTTPException(415, "Поддерживаются только файлы .xlsx.")
+        supporting = attachments or []
+        if mode == "local" and (goal.strip() or supporting):
+            raise HTTPException(422, "Вопрос и расшифровки доступны в автономном анализе.")
         current_storage = request.app.state.storage
-        fd, temp_name = tempfile.mkstemp(prefix="upload-", suffix=".xlsx", dir=current_storage.root / "uploads")
-        staged = Path(temp_name)
-        digest = hashlib.sha256()
-        size = 0
+        uploads = [file, *supporting]
         try:
-            with os.fdopen(fd, "wb") as destination:
-                while chunk := await file.read(64 * 1024):
-                    size += len(chunk)
-                    if size > MAX_UPLOAD_BYTES:
-                        raise HTTPException(413, "Максимальный размер файла — 20 МиБ.")
-                    digest.update(chunk)
-                    destination.write(chunk)
-            await run_in_threadpool(validate_upload, staged)
-            identifier = str(uuid.uuid4())
-            await run_in_threadpool(current_storage.save_original, identifier, staged)
-            return await run_in_threadpool(request.app.state.jobs.create,
-                job_id=identifier, filename=filename, size_bytes=size, sha256=digest.hexdigest(), mode=mode)
+            with tempfile.TemporaryDirectory(prefix="upload-", dir=current_storage.root / "uploads") as tmp:
+                books = []
+                names = set()
+                total = 0
+                for index, upload in enumerate(uploads):
+                    filename = Path((upload.filename or "").replace(chr(92), "/")).name
+                    filename = re.sub(r"[\x00-\x1f\x7f]", "_", filename)[:240]
+                    if not filename.lower().endswith(".xlsx"):
+                        raise HTTPException(415, "Поддерживаются только файлы .xlsx.")
+                    if filename.casefold() in names:
+                        raise HTTPException(422, "Укажите разные имена для книги и её приложений.")
+                    names.add(filename.casefold())
+                    path = Path(tmp) / f"{index}.xlsx"
+                    digest = hashlib.sha256()
+                    with path.open("wb") as dest:
+                        while chunk := await upload.read(64 * 1024):
+                            total += len(chunk)
+                            if total > MAX_UPLOAD_BYTES:
+                                raise HTTPException(413, "Общий размер книг должен быть не больше 20 МиБ.")
+                            digest.update(chunk)
+                            dest.write(chunk)
+                    await run_in_threadpool(validate_upload, path)
+                    books.append((path, {"name": filename, "sha256": digest.hexdigest(), "size": path.stat().st_size}))
+                identifier = str(uuid.uuid4())
+                main_path, main = books[0]
+                await run_in_threadpool(current_storage.save_original, identifier, main_path)
+                for index, (path, _) in enumerate(books[1:]):
+                    await run_in_threadpool(current_storage.save_attachment, identifier, index, path)
+                assignment = {"goal": goal.strip(), "attachments": [meta for _, meta in books[1:]]}
+                return await run_in_threadpool(request.app.state.jobs.create, job_id=identifier,
+                    filename=main["name"], size_bytes=main["size"], sha256=main["sha256"], mode=mode,
+                    research_input=assignment if mode == "gigachat" else None)
         finally:
-            staged.unlink(missing_ok=True)
-            await file.close()
+            for upload in uploads:
+                await upload.close()
 
     @application.get("/api/jobs/{job_id}")
     def get_job(request: Request, job_id: str):
@@ -216,29 +287,88 @@ def create_app(*, data_dir: Path | str | None = None, database_url: str | None =
             raise HTTPException(409, "Повторить можно только ошибочную или отменённую задачу.") from None
 
     @application.get("/api/jobs/{job_id}/report")
-    def get_report(request: Request, job_id: str):
-        job = _job_or_404(request.app.state.jobs, job_id)
-        if job["status"] != "completed":
-            raise HTTPException(409, "Отчёт будет доступен после завершения анализа.")
-        path = request.app.state.storage.report_path(job["id"], "json")
-        try:
-            report = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, ValueError):
-            raise HTTPException(503, "Сохранённый отчёт недоступен.") from None
-        if not isinstance(report, dict):
-            raise HTTPException(503, "Сохранённый отчёт недоступен.")
+    def get_report(request: Request, job_id: str, revision: int | None = Query(default=None, ge=1)):
+        job = _completed_job(request, job_id)
+        report = _report_revision(request.app.state.storage, job["id"], revision)
+        if report.get("engine") == "deepagents":
+            return report
         from .presentation import build_presentation
         from .decision import build_decision_assessment
         return {**report, "decision_assessment": build_decision_assessment(report), "presentation": build_presentation(report)}
 
+    @application.get("/api/jobs/{job_id}/chat")
+    def get_chat(request: Request, job_id: str):
+        job = _completed_job(request, job_id)
+        turns = request.app.state.jobs.chat_history(job["id"])
+        if turns and request.app.state.jobs.research_input(job["id"]) is not None:
+            from .research_report import read_replies
+            replies = read_replies(request.app.state.storage.output_dir(job["id"]))
+            turns = [{**turn, **replies.get(turn["request_id"], {})} for turn in turns]
+        return {"turns": turns}
+
+    @application.post("/api/jobs/{job_id}/chat")
+    def ask_question(request: Request, job_id: str, body: ReportQuestion):
+        from .report_chat import answer_question
+
+        job = _completed_job(request, job_id)
+        job_id, request_id = job["id"], str(body.request_id)
+        jobs, storage = request.app.state.jobs, request.app.state.storage
+        lease, cached = jobs.begin_chat(job_id, request_id, body.question)
+        if cached is not None:
+            if jobs.research_input(job_id) is not None:
+                from .research_report import read_replies
+                cached.update(read_replies(storage.output_dir(job_id)).get(request_id, {}))
+            return cached
+        committed = False
+        try:
+            if not os.environ.get("GIGACHAT_CREDENTIALS", "").strip():
+                raise HTTPException(503, "Для новых вопросов требуется настроить GigaChat.")
+            # A workbook is expanded in API memory while the model uses the tools.
+            slot = request.app.state.chat_slot
+            if not slot.acquire(blocking=False):
+                raise HTTPException(409, "Сервис отвечает на другой вопрос. Повторите отправку немного позже.")
+            try:
+                report = _saved_report(storage, job_id)
+                if report.get("job_id") not in (None, job_id) or report.get("source_sha256") not in (None, job["sha256"]):
+                    raise HTTPException(503, "Не удалось сопоставить отчёт с исходной книгой задачи.")
+                client = GigaChatClient(timeout=60, request_lock_dir=storage.root)
+                path = storage.source_path(job_id, job["sha256"])
+                if report.get("engine") == "deepagents":
+                    from .autonomous import continue_autonomous
+                    assignment = jobs.research_input(job_id) or {"attachments": []}
+                    result = continue_autonomous(path, storage.output_dir(job_id), client=client,
+                        question=body.question, request_id=request_id, attachments=storage.attachments_for(job_id, assignment))
+                else:
+                    result = answer_question(load_workbook(path), report, jobs.chat_history(job_id, limit=6), body.question, client)
+                turn = jobs.finish_chat(job_id, request_id, lease, result)
+                committed = True
+                return {**turn, **result}
+            finally:
+                slot.release()
+        except (GigaChatError, ProviderError) as exc:
+            # These provider exceptions contain sanitized diagnostics, never the payload.
+            logger.warning("Report chat failed for job %s: %s", job_id, exc)
+            raise HTTPException(503, "Не удалось получить ответ от GigaChat. Попробуйте ещё раз.") from None
+        except WorkbookReadError:
+            raise HTTPException(503, "Не удалось прочитать исходную книгу задачи.") from None
+        finally:
+            if not committed:
+                jobs.abort_chat(job_id, request_id, lease)
+
     @application.get("/api/jobs/{job_id}/download")
-    def download_report(request: Request, job_id: str, format: str = Query(default="html", pattern="^(json|html|pptx)$")):
-        job = _job_or_404(request.app.state.jobs, job_id)
-        if job["status"] != "completed":
-            raise HTTPException(409, "Отчёт будет доступен после завершения анализа.")
+    def download_report(request: Request, job_id: str, format: str = Query(default="html", pattern="^(json|html|pptx)$"),
+                        revision: int | None = Query(default=None, ge=1)):
+        job = _completed_job(request, job_id)
+        storage = request.app.state.storage
+        report = _report_revision(storage, job["id"], revision)
         if format == "pptx":
             from .export_service import cached_pptx, ExportError
-            source = request.app.state.storage.report_path(job["id"], "json")
+            source = storage.report_path(job["id"], "json")
+            if report.get("engine") == "deepagents":
+                payload = json.dumps(report, ensure_ascii=False, allow_nan=False).encode("utf-8")
+                source = storage.output_dir(job["id"]) / ("export-" + hashlib.sha256(payload).hexdigest() + ".json")
+                if not source.exists():
+                    atomic_write(source, payload)
             try:
                 path = cached_pptx(source, request.app.state.storage.output_dir(job["id"]))
             except ExportError as exc:
@@ -248,27 +378,57 @@ def create_app(*, data_dir: Path | str | None = None, database_url: str | None =
         if format == "html":
             # Render the current reader view from saved results; never rerun the
             # agent or overwrite either original JSON or historic HTML exports.
-            path = request.app.state.storage.report_path(job["id"], "json")
-            try:
-                report = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeError, ValueError):
-                raise HTTPException(503, "Сохранённый отчёт недоступен.") from None
-            if not isinstance(report, dict):
-                raise HTTPException(503, "Сохранённый отчёт недоступен.")
             from .report import render_html
             return HTMLResponse(render_html(report), headers={
                 "Content-Disposition": f'attachment; filename="analysis-{job["id"]}.html"',
                 "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"})
-        path = request.app.state.storage.report_path(job["id"], "json")
+        if report.get("engine") == "deepagents":
+            return JSONResponse(report, headers={"Content-Disposition": f'attachment; filename="analysis-{job["id"]}.json"'})
+        path = storage.report_path(job["id"], "json")
         return FileResponse(path, filename=f"analysis-{job['id']}.{format}", media_type=(
             "application/json" if format == "json" else "text/html"), headers={
                 "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"})
 
+    @application.get("/api/jobs/{job_id}/artifacts/{artifact_id}")
+    def get_artifact_record(request: Request, job_id: str, artifact_id: str):
+        from .research_tools import get_artifact
+        job = _completed_job(request, job_id)
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", artifact_id):
+            raise HTTPException(404, "Расчёт не найден.")
+        record = get_artifact(request.app.state.storage.output_dir(job["id"]) / "investigation", artifact_id)
+        if not record:
+            raise HTTPException(404, "Расчёт не найден.")
+        return record
+
+    @application.get("/api/jobs/{job_id}/artifacts/{artifact_id}/workbook")
+    def download_scenario(request: Request, job_id: str, artifact_id: str):
+        from .research_tools import scenario_artifact_path
+        job = _completed_job(request, job_id)
+        path = scenario_artifact_path(request.app.state.storage.output_dir(job["id"]) / "investigation", artifact_id)
+        if not path:
+            raise HTTPException(404, "Подтверждённая сценарная копия отсутствует.")
+        return FileResponse(path, filename=f"{artifact_id}.xlsx",
+                            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
     @application.get("/api/jobs/{job_id}/cells")
     def evidence_cells(request: Request, job_id: str, sheet: str = Query(min_length=1, max_length=128),
-                       range: str = Query(min_length=1, max_length=32)):
+                       range: str = Query(min_length=1, max_length=32), source: str = Query(default="main", max_length=240),
+                       version: str | None = Query(default=None, max_length=64)):
         job = _job_or_404(request.app.state.jobs, job_id)
-        path = request.app.state.storage.source_path(job["id"], job["sha256"])
+        storage = request.app.state.storage
+        if source == "main":
+            digest = job["sha256"]
+            path = storage.source_path(job["id"], digest)
+        else:
+            assignment = request.app.state.jobs.research_input(job["id"]) or {"attachments": []}
+            match = next(((i, item) for i, item in enumerate(assignment["attachments"]) if item["name"] == source), None)
+            if match is None:
+                raise HTTPException(404, "Источник не найден.")
+            index, meta = match
+            digest = meta["sha256"]
+            path = storage.attachment_path(job["id"], index, digest)
+        if version is not None and version != digest:
+            raise HTTPException(409, "Ссылка относится к другой версии книги.")
         from .tools import WorkbookTools
         result = WorkbookTools(load_workbook(path)).call("read_cells", {"sheet": sheet, "range": range})
         if result.get("error"):

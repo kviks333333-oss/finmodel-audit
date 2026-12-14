@@ -5,6 +5,16 @@ import {ReportOverview, KeyMetrics, FinancialGroups, ComparisonCharts, Sensitivi
 import ImpactPanel from './ImpactPanel.jsx';
 import DecisionPanel from './DecisionPanel.jsx';
 import PptxDownload from './PptxDownload.jsx';
+import JobMetrics from './JobMetrics.jsx';
+import ResearchReportView from './ResearchReportView.jsx';
+import ReportChat from './ReportChat.jsx';
+
+function jobLabel(job, report) {
+  if (job.status === 'completed' && (report?.research?.completion === 'partial' || (!report && job.stage === 'partial_report'))) {
+    return 'Частичный отчёт';
+  }
+  return STATUS[job.status] || job.status;
+}
 
 function Icon({name, ...props}) {
   const paths = {file: 'M8 3h7l5 5v13H4V3h4m7 0v6h5M8 13h8M8 17h5',
@@ -17,6 +27,8 @@ function Icon({name, ...props}) {
 export function UploadPanel({configured, onCreated}) {
   const [file, setFile] = useState(null), [mode, setMode] = useState('gigachat');
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
+  const [goal, setGoal] = useState('');
+  const [attachments, setAttachments] = useState([]);
   const input = useRef(null);
   const select = f => {
     setError('');
@@ -32,6 +44,10 @@ export function UploadPanel({configured, onCreated}) {
     setBusy(true); setError('');
     try {
       const body = new FormData(); body.append('file', file); body.append('mode', mode);
+      if (mode === 'gigachat') {
+        if (goal.trim()) body.append('goal', goal.trim());
+        for (const attachment of attachments) body.append('attachments', attachment);
+      }
       const job = await api('/jobs', {method: 'POST', body}); onCreated(job);
     } catch (e) {setError(e.message);} finally {setBusy(false);}
   }
@@ -50,6 +66,11 @@ export function UploadPanel({configured, onCreated}) {
         <label><input type="radio" name="mode" value="gigachat" checked={mode === 'gigachat'} onChange={() => setMode('gigachat')}/><span><strong>Анализ с GigaChat</strong><small>Проверка расчётов и интерпретация модели</small></span></label>
         <label><input type="radio" name="mode" value="local" checked={mode === 'local'} onChange={() => setMode('local')}/><span><strong>Локальная проверка</strong><small>Проверки формул и финансовых связей, без LLM</small></span></label>
       </fieldset>
+      {mode === 'gigachat' && <fieldset className="research-inputs"><legend>Задание аналитику</legend>
+        <label>Цель исследования <small>(по желанию)</small><textarea rows={2} maxLength={2000} value={goal} onChange={event => setGoal(event.target.value)}/></label>
+        <label>Дополнительные книги XLSX <small>(до 20 МиБ вместе с основной книгой)</small>
+          <input type="file" accept=".xlsx" multiple onChange={event => setAttachments(Array.from(event.target.files))}/></label>
+      </fieldset>}
       {mode === 'gigachat' && <p className="data-note">Выбранные агентом фрагменты книги будут переданы в API GigaChat.</p>}
       {mode === 'gigachat' && configured === false && <p className="notice">GigaChat пока не настроен. Доступна локальная проверка.</p>}
       {error && <p className="error" role="alert">{error}</p>}
@@ -327,8 +348,11 @@ function CellDrawer({data, error, reference, onClose}) {
   return <div className="drawer-backdrop" onClick={onClose}><aside className="drawer" role="dialog" aria-modal="true" aria-label="Источник в Excel" onClick={e => e.stopPropagation()}>
     <div className="section-heading"><span className="eyebrow">ИСТОЧНИК В EXCEL</span><button ref={closeButton} className="icon-button" onClick={onClose} aria-label="Закрыть источник"><Icon name="close"/></button></div>
     <h2>{reference.sheet}</h2><div className="cell-address">{reference.cell}</div>
+    {reference.source && reference.source !== 'main' && <p>{reference.source}</p>}
     {error ? <p className="error" role="alert">{error}</p> : !data ? <p>Читаем ячейку…</p> : <>
-      <label className="detail-label">Сохранённое значение</label><div className="cell-value">{displayValue(cell?.value)}</div>
+      {data.cells?.length > 1 && <table><thead><tr><th>Ячейка</th><th>Значение</th><th>Формула</th></tr></thead>
+        <tbody>{data.cells.map(item => <tr key={item.address || item.cell}><td>{item.address || item.cell}</td><td>{displayValue(item.value)}</td><td>{item.formula}</td></tr>)}</tbody></table>}
+      <label className="detail-label">Сохранённое значение{data.cells?.length > 1 ? ' первой ячейки' : ''}</label><div className="cell-value">{displayValue(cell?.value)}</div>
       {typeof cell?.value==='number' && <p className="exact-value">Точное сохранённое значение: <code>{String(cell.value)}</code></p>}
       <label className="detail-label">Формула</label><pre>{cell?.formula || (cell?.formula_type ? 'Формула недоступна в этом представлении' : 'Формула отсутствует')}</pre>
       {cell?.row_context && <><label className="detail-label">Подписи в строке</label><pre>{JSON.stringify(cell.row_context,null,2)}</pre></>}
@@ -340,45 +364,50 @@ function CellDrawer({data, error, reference, onClose}) {
 
 export default function App() {
   const [health,setHealth]=useState(null),[jobs,setJobs]=useState([]),[selected,setSelected]=useState(null);
-  const [report,setReport]=useState(null),[error,setError]=useState(''),[loading,setLoading]=useState(false);
+  const [loadedReport,setLoadedReport]=useState(null),[error,setError]=useState(''),[loading,setLoading]=useState(false);
+  const [reportRefresh, setReportRefresh] = useState(0);
   const [evidence,setEvidence]=useState(null),[cell,setCell]=useState(null),[cellError,setCellError]=useState('');
   const evidenceRequest = useRef(0);
   const closeEvidence = useCallback(()=>{evidenceRequest.current++;setEvidence(null);},[]);
   const selectedId = selected?.id;
+  const report = selected?.report_available && loadedReport?.jobId === selectedId ? loadedReport.data : null;
   useEffect(() => {let live=true; const refresh=async()=>{try{const [h,j]=await Promise.all([api('/health'),api('/jobs')]);if(live){setHealth(h);setJobs(j.jobs || []);}}catch(e){if(live)setError(e.message);}};refresh();const timer=setInterval(refresh,5000);return()=>{live=false;clearInterval(timer);};},[]);
   useEffect(() => {
-    if (!selectedId) {setReport(null);return;}
-    let live=true, timer; setReport(null);setLoading(true);
+    if (!selectedId) {setLoadedReport(null);return;}
+    let live=true, timer; setLoadedReport(null);setLoading(true);
     const refresh=async()=>{
       let terminal=false;
       try{
         const job=await api(`/jobs/${selectedId}`);if(!live)return;setSelected(job);
-        if(job.report_available){const r=await api(`/jobs/${selectedId}/report`);if(live)setReport(r);}
+        if(job.report_available){setLoading(true);const r=await api(`/jobs/${selectedId}/report`);if(live)setLoadedReport({jobId:selectedId,data:r});}
         terminal=!['queued','running'].includes(job.status);
         if(live)setError('');
       }catch(e){if(live)setError(e.message);}
       finally{if(live){setLoading(false);if(!terminal)timer=setTimeout(refresh,2000);}}
     };
     refresh();return()=>{live=false;clearTimeout(timer);};
-  },[selectedId]);
+  },[selectedId,reportRefresh]);
   async function action(name){try{const job=await api(`/jobs/${selectedId}/${name}`,{method:'POST'});setSelected(null);setTimeout(()=>setSelected(job),0);setError('');}catch(e){setError(e.message);}}
-  async function showEvidence(ref){const request=++evidenceRequest.current;setEvidence(ref);setCell(null);setCellError('');try{const result=await api(`/jobs/${selectedId}/cells?${new URLSearchParams({sheet:ref.sheet,range:ref.cell})}`);if(request===evidenceRequest.current)setCell(result);}catch(e){if(request===evidenceRequest.current)setCellError(e.message);}}
+  async function showEvidence(ref){const request=++evidenceRequest.current;setEvidence(ref);setCell(null);setCellError('');try{const result=await api(`/jobs/${selectedId}/cells?${new URLSearchParams({sheet:ref.sheet,range:ref.cell,...(ref.source && {source:ref.source}),...(ref.source_version && {version:ref.source_version})})}`);if(request===evidenceRequest.current)setCell(result);}catch(e){if(request===evidenceRequest.current)setCellError(e.message);}}
   const running=['queued','running'].includes(selected?.status);
   return <div className="app-shell">
     <aside className="sidebar"><div className="brand"><div className="brand-symbol">ƒ</div><div>Финансовый аудит<small>Рабочее пространство</small></div></div>
       <button className="new-analysis" onClick={()=>{setSelected(null);setError('');}}>+ Новый анализ</button>
       <div className="sidebar-label">ИСТОРИЯ ПРОВЕРОК</div>
-      <nav aria-label="История анализов" className="job-list">{jobs.length===0?<p className="empty-history">Здесь появятся ваши модели и результаты проверок.</p>:jobs.map(job=><button key={job.id} className={`job-item ${selectedId===job.id?'selected':''}`} onClick={()=>{setSelected(job);setError('');}}><Icon name="file"/><span><strong>{job.filename}</strong><small><i className={`status-dot ${job.status}`}/>{STATUS[job.status] || job.status}</small></span></button>)}</nav>
+      <nav aria-label="История анализов" className="job-list">{jobs.length===0?<p className="empty-history">Здесь появятся ваши модели и результаты проверок.</p>:jobs.map(job=><button key={job.id} className={`job-item ${selectedId===job.id?'selected':''}`} onClick={()=>{if(selectedId!==job.id)setSelected(job);setError('');}}><Icon name="file"/><span><strong>{job.filename}</strong><small><i className={`status-dot ${job.status}`}/>{jobLabel(job)}</small></span></button>)}</nav>
       <div className="sidebar-footer"><span className={`connection-dot ${health?'connected':''}`}/>{health?'Локальный сервис работает':'Подключаемся к сервису'}<small>Учебный проект · GigaChat</small></div>
     </aside>
     <main className="main"><header className="topbar"><span>{selected?'Результаты анализа':'Проверка финансовой модели'}</span><span className="local-label">Локальное пространство</span></header>
       <div className="main-content">{error&&<div className="error global-error" role="alert">{error}<button onClick={()=>setError('')} aria-label="Закрыть сообщение">×</button></div>}
       {!selected?<><UploadPanel configured={health?.provider?.configured} onCreated={job=>{setSelected(job);setJobs(prev=>[job,...prev]);}}/>
         <section className="workflow-explainer"><h3>От исходных формул к заключению</h3><div>{STAGES.map(([id,title],i)=><div key={id}><span>0{i+1}</span><strong>{title}</strong><p>{['Формулы, связи и вопросы для проверки','Предпосылки и ограничения проверки','Условия использования модели','Показатели, сравнения и локальные сценарии'][i]}</p></div>)}</div></section></>:
-        <><div className="report-header"><div><div className="eyebrow">ФИНАНСОВАЯ МОДЕЛЬ</div><h1>{selected.filename}</h1><div className="report-meta"><span className={`status ${selected.status}`}>{STATUS[selected.status]}</span><span>{selected.mode==='local'?'Локальная проверка':(report?.provider?.version || report?.provider?.model || 'GigaChat')}</span></div></div><div className="report-actions">{selected.report_available&&<><a className="secondary" href={`/api/jobs/${selectedId}/download?format=html`}>Скачать отчёт</a><PptxDownload jobId={selectedId}/><a className="text-link" href={`/api/jobs/${selectedId}/download?format=json`}>JSON</a></>}{running&&<button className="secondary" onClick={()=>action('cancel')}>Остановить</button>}{['failed','cancelled'].includes(selected.status)&&<button className="primary" onClick={()=>action('retry')}>Повторить анализ</button>}</div></div>
-          {running&&<section className="progress-section"><div className="progress-heading"><strong>{selected.status==='queued'?'Модель ожидает запуска':'Агент изучает модель'}</strong><span>{typeof selected.progress==='number'?`${Math.round(selected.progress)}%`:''}</span></div><div className="progress-track"><div style={{width:`${Math.max(3,Math.min(100,Number(selected.progress)||0))}%`}}/></div><ol>{STAGES.map(([id,title],i)=><li key={id} className={selected.stage===id?'current':''}><span>{i+1}</span>{title}</li>)}</ol><p>Результаты сохраняются по этапам. Можно продолжать работу в другой вкладке.</p></section>}
+        <><div className="report-header"><div><div className="eyebrow">ФИНАНСОВАЯ МОДЕЛЬ</div><h1>{selected.filename}</h1><div className="report-meta"><span className={`status ${selected.status}`}>{jobLabel(selected, report)}</span><span>{selected.mode==='local'?'Локальная проверка':(report?.provider?.version || report?.provider?.model || 'GigaChat')}</span></div>
+          <JobMetrics job={selected} report={report} loading={loading}/>
+        </div><div className="report-actions">{selected.report_available&&<><a className="secondary" href={`/api/jobs/${selectedId}/download?format=html`}>Скачать отчёт</a><PptxDownload jobId={selectedId}/><a className="text-link" href={`/api/jobs/${selectedId}/download?format=json`}>JSON</a></>}{running&&<button className="secondary" onClick={()=>action('cancel')}>Остановить</button>}{['failed','cancelled'].includes(selected.status)&&<button className="primary" onClick={()=>action('retry')}>Повторить анализ</button>}</div></div>
+          {running&&<section className="progress-section"><div className="progress-heading"><strong>{selected.status==='queued'?'Модель ожидает запуска':'Агент изучает модель'}</strong><span>{selected.mode==='local' && typeof selected.progress==='number'?`${Math.round(selected.progress)}%`:''}</span></div>{selected.mode==='local' && <div className="progress-track"><div style={{width:`${Math.max(3,Math.min(100,Number(selected.progress)||0))}%`}}/></div>}{selected.mode === 'local' ? <ol>{STAGES.map(([id,title],i)=><li key={id} className={selected.stage===id?'current':''}><span>{i+1}</span>{title}</li>)}</ol> : <p>Агент выбирает инструменты по результатам чтения книги. Ход исследования сохраняется.</p>}</section>}
           {selected.error&&<p className="error" role="alert">{selected.error}</p>}
-          {report?<ReportView key={selectedId} report={report} onEvidence={showEvidence}/>:!running&&<p className="empty-result">{loading?'Загружаем результат…':'Отчёт ещё не сформирован.'}</p>}
+          {selected.status==='completed' && <ReportChat key={`chat-${selectedId}`} jobId={selectedId} configured={health?.provider?.configured} onEvidence={showEvidence} onPublished={() => setReportRefresh(value => value + 1)}/>}
+          {report?.engine === 'deepagents' ? <ResearchReportView report={report} jobId={selectedId} onEvidence={showEvidence}/> : report?<ReportView key={selectedId} report={report} onEvidence={showEvidence}/>:!running&&<p className="empty-result">{loading?'Загружаем результат…':'Отчёт ещё не сформирован.'}</p>}
         </>}
       </div><footer className="main-footer">Выводы с источниками. Оригинальные файлы сохраняются.</footer>
     </main>

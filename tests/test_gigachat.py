@@ -19,6 +19,7 @@ from finmodel_audit.gigachat import (
     GigaChatClient,
     GigaChatError,
     OAUTH_URL,
+    _GigaChatConnection,
     _NoRedirect,
     load_env_file,
 )
@@ -89,6 +90,44 @@ class ClientTests(unittest.TestCase):
         self.addCleanup(transport.stop)
         self.opener = self.build_opener.return_value
         self.client = GigaChatClient()
+
+    def test_service_chat_clients_share_one_slot_and_release_it_on_failure(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            first = GigaChatClient(request_lock_dir=path)
+            second = GigaChatClient(request_lock_dir=path)
+            def check_slot(*args, **kwargs):
+                with (path / ".gigachat-request.lock").open("rb") as handle:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                raise GigaChatError("synthetic failure")
+            with patch.object(first, "_get_access_token", side_effect=check_slot):
+                with self.assertRaises(GigaChatError):
+                    first.chat([{"role": "user", "content": "Тест"}])
+            with (path / ".gigachat-request.lock").open("rb") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with patch.object(second, "_get_access_token", side_effect=check_slot):
+                with self.assertRaises(GigaChatError):
+                    second.chat([{"role": "user", "content": "Тест"}])
+
+    def test_handshake_retry_keeps_the_response_timeout_and_certificate_checks(self):
+        connection = _GigaChatConnection("example.test", timeout=30, context=self.client._ssl_context)
+        socket = Mock()
+        with patch("http.client.HTTPSConnection.connect", autospec=True) as connect:
+            def handshake(conn):
+                if connect.call_count == 1:
+                    raise TimeoutError()
+                conn.sock = socket
+            connect.side_effect = handshake
+            connection.connect()
+            self.assertEqual(connect.call_count, 2)
+        socket.settimeout.assert_called_once_with(30)
+        with patch("http.client.HTTPSConnection.connect", side_effect=ssl.SSLCertVerificationError) as connect:
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                connection.connect()
+            self.assertEqual(connect.call_count, 1)
 
     def test_function_validation_uses_public_schema_without_chat_payload(self):
         description = {"name": "read_demo", "parameters": {"type": "object", "properties": {}}}

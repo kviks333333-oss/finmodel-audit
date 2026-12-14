@@ -24,6 +24,7 @@ x-app: &app
     - gigachat_env
   volumes:
     - work_data:/data
+    - research_ipc:/run/finmodel-sandbox:ro
   tmpfs:
     - /tmp:size=256m,mode=1777
   read_only: true
@@ -35,6 +36,8 @@ x-app: &app
   mem_limit: 1024m
   logging: *bounded-logging
   depends_on:
+    research-sandbox:
+      condition: service_started
     postgres:
       condition: service_healthy
     s3:
@@ -43,6 +46,29 @@ x-app: &app
       condition: service_completed_successfully
 
 services:
+  research-sandbox:
+    image: finmodel-research-sandbox:0.2.0
+    build: ./sandbox
+    init: true
+    restart: unless-stopped
+    network_mode: none
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    cap_add: [SYS_CHROOT, SETUID, SETGID, CHOWN, DAC_OVERRIDE, KILL]
+    devices:
+      - /dev/null:/jail/dev/null:rw
+      - /dev/urandom:/jail/dev/urandom:r
+    volumes:
+      - research_ipc:/run/finmodel-sandbox
+    tmpfs:
+      - /jail/runs:size=224m,mode=0711,nosuid,nodev
+      - /tmp:size=32m,mode=0700,nosuid,nodev
+    mem_limit: 768m
+    pids_limit: 64
+    cpus: 1
+    logging: *bounded-logging
   api:
     <<: *app
     mem_limit: 512m
@@ -146,6 +172,7 @@ secrets:
     file: .env
 
 volumes:
+  research_ipc:
   work_data:
   postgres_data:
   object_data:

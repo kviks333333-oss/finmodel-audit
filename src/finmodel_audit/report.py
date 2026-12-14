@@ -302,7 +302,135 @@ def _calculations_html(items: list[dict]) -> str:
     return "<details><summary>Дополнительные расчёты</summary><p>Только локальные выражения при фиксированных остальных входах. Полный пересчёт книги не выполняется.</p>" + "".join(fragments) + "</details>"
 
 
+def _question_review_html(review):
+    if not review:
+        return "", ""
+    statuses = {"answered": "Есть ответ", "unresolved": "Открытый вопрос", "pending": "Ожидает проверки"}
+    items = review.get("items") or []
+    original = review.get("question", "")
+    rows = ['<section class="question-review"><h2>Ответ на вопрос аналитика</h2>']
+    if len(items) != 1 or original != items[0].get("question"):
+        rows.append(f"<p>{escape(original)}</p>")
+    if not items:
+        rows.append("<p>Ответ ожидает проверки.</p>")
+    sources = {}
+    source_details = []
+    saved_cells = {(ref.get("source", "main"), ref.get("source_version", ""), ref["sheet"], ref["cell"]): ref
+                   for item in items for ref in item.get("evidence", []) if "value" in ref}
+    for item in items:
+        rows.append(f'<article><h3>{escape(item["question"])}</h3><small>{statuses.get(item["status"], "")}</small>')
+        if item.get("answer"):
+            rows.append(f'<p>{escape(item["answer"])}</p>')
+        links = []
+        for ref in item.get("evidence", []):
+            source = ref.get("source", "main")
+            version = ref.get("source_version", "")
+            key = (source, version, ref["sheet"], ref["cell"])
+            label = escape(("" if source == "main" else source + " · ") + ref["sheet"] + "!" + ref["cell"])
+            if key not in sources:
+                ref = saved_cells.get(key, ref)
+                anchor = f"question-cell-{len(sources) + 1}"
+                sources[key] = anchor
+                source_details.append(f'<article id="{anchor}"><h3>{label}</h3>')
+                if "value" in ref:
+                    value = str(ref["value"]) if ref["value"] is not None else (
+                        "Нет сохранённого результата формулы" if ref.get("formula") else "Пустая ячейка")
+                    source_details.append(f"<p>Сохранённое значение — {escape(value)}</p>")
+                if ref.get("formula"):
+                    source_details.append(f'<p>Формула <code>{escape(ref["formula"])}</code></p>')
+                if ref.get("number_format"):
+                    source_details.append(f'<p>Формат ячейки <code>{escape(ref["number_format"])}</code></p>')
+                if ref.get("clipped"):
+                    source_details.append("<p>В экспорт включено начало длинной записи.</p>")
+                if version:
+                    source_details.append(f"<small>Версия книги {escape(version)}</small>")
+                source_details.append("</article>")
+            links.append(f'<a href="#{sources[key]}">{label}</a>')
+        if links:
+            rows.append("<p>Источники · " + " · ".join(links) + "</p>")
+        rows.append("</article>")
+    rows.append("</section>")
+    appendix = "<section><h2>Ячейки ответа</h2>" + "".join(source_details) + "</section>" if sources else ""
+    return "".join(rows), appendix
+
+
+def _calculation_paths_html(paths):
+    if not paths:
+        return ""
+
+    def address(node):
+        return escape(node["sheet"] + "!" + node["cell"])
+
+    def saved(node):
+        if node.get("value") is None:
+            return "Нет сохранённого результата" if node.get("formula") else "Пусто"
+        return escape(str(node["value"]))
+
+    rows = ["<section><h2>Цепочки расчётов</h2><p>Стрелка ведёт от входной ячейки к формуле, которая на неё "
+            "ссылается. Условная формула может использовать только одну из ветвей.</p>"]
+    for path in paths:
+        nodes = path["nodes"]
+        source = "" if path["source"] == "main" else escape(path["source"]) + " · "
+        rows.append(f"<article><h3>{source}{address(path['anchor'])} · {saved(path['anchor'])}</h3>")
+        rows.append("<p>" + " → ".join(address(nodes[i]) for i in path["chain"]) + "</p>")
+        check = escape(path["reconciliation_summary"])
+        if "recomputed" in path["reconciliation"]:
+            check += f" Получено {escape(str(path['reconciliation']['recomputed']))}."
+        rows.append(f"<p>{check}</p>")
+        rows.extend(f"<p>{escape(note)}</p>" for note in path["coverage_notes"])
+        rows.append("<details><summary>Ячейки, значения и формулы</summary><table><thead><tr>"
+                    "<th>Ячейка и соседние подписи</th><th>Значение и формат</th>"
+                    "<th>Формула и показанные входы</th></tr></thead><tbody>")
+        for i, node in enumerate(nodes):
+            labels = "".join("<br><small>" + escape(label["cell"] + " · " + str(label["value"])) + "</small>"
+                             for label in node.get("nearby_labels", []))
+            value = saved(node)
+            if node.get("number_format"):
+                value += "<br><small>" + escape(node["number_format"]) + "</small>"
+            formula = "<code>" + escape(node.get("formula") or "") + "</code>"
+            if node.get("clipped"):
+                formula += "<br><small>Запись сокращена</small>"
+            inputs = [address(nodes[edge["from"]]) for edge in path["edges"] if edge["to"] == i]
+            formula += "<br>" + " · ".join(inputs) if inputs else ""
+            rows.append(f"<tr><td>{address(node)}{labels}</td><td>{value}</td><td>{formula}</td></tr>")
+        rows.append("</tbody></table></details></article>")
+    return "".join(rows) + "</section>"
+
+
+def _research_html(report: dict) -> str:
+    def txt(value):
+        return escape(str(value or ""))
+
+    research = report["research"]
+    sections = []
+    for stage in report["stages"]:
+        rows = [f"<h2>{txt(stage['title'])}</h2><p>{txt(stage['summary'])}</p>"]
+        for item in stage["observations"]:
+            refs = [f"{ref.get('source', 'main')} · {ref['sheet']}!{ref['cell']} ({ref.get('source_version', '')})"
+                    for ref in item["evidence"]]
+            rows.extend([f"<article><h3>{txt(item['title'])}</h3>", f"<p>{txt(item['detail'])}</p>",
+                         f"<p>{txt(item['impact'])}</p>"])
+            rows.append("<small>" + "<br>".join(txt(ref) for ref in [*refs, *item['artifact_ids']]) + "</small></article>")
+        rows.extend(f"<p>{txt(limit)}</p>" for limit in stage["limitations"])
+        sections.append("<section>" + "".join(rows) + "</section>")
+    questions = "".join(f"<li>{txt(q)}</li>" for q in research["open_questions"])
+    completeness = "Частичный отчёт" if research["completion"] == "partial" else "Опубликованный отчёт"
+    question_review, cells = _question_review_html(report.get("question_review"))
+    purpose_refs = [txt(f"{ref.get('source', 'main')} · {ref['sheet']}!{ref['cell']}")
+                    for ref in research.get("purpose_evidence", [])]
+    purpose_sources = "<small>" + "<br>".join(purpose_refs) + "</small>" if purpose_refs else ""
+    return ('<!doctype html><html lang="ru"><meta charset="utf-8"><title>Заключение по модели</title>'
+            '<style>body{font:16px/1.5 system-ui;max-width:56rem;margin:2rem auto;padding:0 1rem}'
+            'article{border-top:1px solid #ccc}small{overflow-wrap:anywhere}'
+            'td,th{padding:.5rem;text-align:left;vertical-align:top;overflow-wrap:anywhere}</style>'
+            f"<h1>{txt(report.get('source') or 'Финансовая модель')}</h1><p>{completeness} · Редакция {research['revision']}</p>"
+            f"<p>{txt(research['purpose'])}</p>" + purpose_sources + question_review + _calculation_paths_html(report.get("calculation_paths")) + "".join(sections)
+            + (f"<h2>Открытые вопросы</h2><ul>{questions}</ul>" if questions else "") + cells + "</html>")
+
+
 def render_html(report: dict) -> str:
+    if report.get("engine") == "deepagents":
+        return _research_html(report)
     if report.get("schema_version") == 2:
         return render_analysis_html(report)
     rows = []

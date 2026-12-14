@@ -5,6 +5,7 @@ import json
 import tempfile
 import unittest
 from unittest.mock import patch
+import uuid
 from zipfile import ZipFile
 
 from fastapi.testclient import TestClient
@@ -163,6 +164,59 @@ class ServerTests(unittest.TestCase):
         bounded = self.client.get(f"/api/jobs/{job['id']}/cells", params={"sheet": "Model", "range": "A1:XFD1048576"}).json()
         self.assertLessEqual(len(bounded["cells"]), 200)
         self.assertTrue(bounded["truncated"])
+
+    def test_report_questions_use_the_saved_workbook_and_replay_the_same_answer(self):
+        job = self.upload().json()
+        url = f"/api/jobs/{job['id']}/chat"
+        body = {"question": "  Чему равно Model!B1?  ", "request_id": str(uuid.uuid4())}
+        self.assertEqual(self.client.get(url).status_code, 409)
+        self.assertEqual(self.client.post(url, json=body).status_code, 409)
+        Worker(self.store, self.storage, pipeline=lambda path, *_a, **_k: audit_workbook(load_workbook(path))).run_once()
+        report_path = self.storage.report_path(job['id'], 'json')
+        before = report_path.read_bytes()
+        self.assertEqual(self.client.get(url).json(), {"turns": []})
+        with patch.dict("os.environ", {"GIGACHAT_CREDENTIALS": "synthetic"}), patch(
+            "finmodel_audit.server.GigaChatClient",
+        ) as client:
+            cell = {"sheet": "Model", "cell": "B1"}
+            def tool(name, arguments):
+                return {"choices": [{"message": {"function_call": {"name": name, "arguments": arguments}}}]}
+            client.return_value.chat.side_effect = [
+                tool("read_cells", {"sheet": "Model", "range": "B1"}),
+                tool("submit_answer", {"answer": "Сохранённое значение равно 84.", "evidence": [cell]}),
+            ]
+            response = self.client.post(url, json=body)
+            self.assertEqual(response.status_code, 200, response.text)
+            turn = response.json()
+            self.assertEqual((turn["question"], turn["evidence"]), (body["question"].strip(), [cell]))
+            self.assertEqual(self.client.post(url, json={**body, "question": "Другой вопрос"}).status_code, 409)
+            self.assertEqual(client.return_value.chat.call_count, 2)
+        with patch.dict("os.environ", {"GIGACHAT_CREDENTIALS": ""}):
+            self.assertEqual(self.client.post(url, json=body).json(), turn)
+            self.assertEqual(self.client.get(url).json(), {"turns": [turn]})
+            self.assertEqual(self.client.post(url, json={**body, "request_id": str(uuid.uuid4())}).status_code, 503)
+        source = self.client.get(url.removesuffix("chat") + "cells", params={"sheet": "Model", "range": "B1"})
+        self.assertEqual(source.json()["cells"][0]["formula"], "=A1*2")
+        self.assertEqual(report_path.read_bytes(), before)
+        self.assertEqual(self.store.get(job["id"])["status"], "completed")
+
+    def test_failed_question_can_be_retried_with_its_original_id(self):
+        job = self.upload().json()
+        Worker(self.store, self.storage, pipeline=lambda path, *_a, **_k: audit_workbook(load_workbook(path))).run_once()
+        url = f"/api/jobs/{job['id']}/chat"
+        body = {"request_id": str(uuid.uuid4()), "question": "Что в A1?"}
+        for question in ("   ", "а" * 2001):
+            self.assertEqual(self.client.post(url, json={**body, "question": question}).status_code, 422)
+        with patch.dict("os.environ", {"GIGACHAT_CREDENTIALS": "synthetic"}), patch(
+            "finmodel_audit.server.GigaChatClient",
+        ) as client:
+            client.return_value.chat.side_effect = RuntimeError("untrusted diagnostics")
+            failure = self.client.post(url, json=body)
+            self.assertEqual(failure.status_code, 503)
+            self.assertNotIn("untrusted", failure.text)
+            self.assertEqual(self.client.get(url).json(), {"turns": []})
+            with patch("finmodel_audit.report_chat.answer_question", return_value={"answer": "Ответ", "evidence": []}):
+                self.assertEqual(self.client.post(url, json=body).status_code, 200)
 
     def test_chunked_multipart_limit_applies_without_content_length(self):
         # Directly lower the ASGI middleware bound, including multipart envelope.

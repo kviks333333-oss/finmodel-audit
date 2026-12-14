@@ -1,0 +1,38 @@
+{
+  "ratings.xlsx": {
+    "url": "https://pages.stern.nyu.edu/~adamodar/pc/ratings.xlsx",
+    "sha256": "fb2858041269ee72026b86807a52e6532296919c52e5d288879beca4a7ceb7f8",
+    "questions": [
+      {"label":"Покрытие процентов", "checks":[{"sheet":"Start here Ratings sheet","cell":"D10","value":6.25}], "words":["покрыт","coverage"]},
+      {"label":"Синтетический рейтинг", "checks":[{"sheet":"Start here Ratings sheet","cell":"D11","value":"A2/A"}], "words":["рейтинг","rating"]},
+      {"label":"Стоимость долга", "checks":[{"sheet":"Start here Ratings sheet","cell":"D13","value":0.0378}], "words":["стоимост","стоить","ставк","cost"]}
+    ]
+  },
+  "cash-flow-statement.xlsx": {
+    "url": "https://business.gov.au/-/media/business-information/templates-and-tools/cash-flow-statement-template.xlsx",
+    "sha256": "944dd313fcbf0cdcc9f8b6782227d23907bcf58f64f7c9e12bf4a0ab095b9ff7",
+    "questions": [
+      {"label":"Незаполненный шаблон", "checks":[{"sheet":"Cash flow statement","cell":"D9","value":null}],"words":["пуст","заполн","отсутств","данных"]},
+      {"label":"Конечный остаток месяца", "checks":[{"sheet":"Cash flow statement","cell":"D40","value":0}],"words":["остат","баланс"]},
+      {"label":"Перенос остатка в следующий месяц", "checks":[{"sheet":"Cash flow statement","cell":"E7","value":0}],"words":["перенос","предыдущ","следующ","начальн"]}
+    ]
+  },
+  "fcffsimpleginzu.xlsx": {
+    "url":"https://pages.stern.nyu.edu/~adamodar/pc/fcffsimpleginzu.xlsx",
+    "sha256":"d6ffb67d965dc22463e4d013636befab3da431e7fc608936a82612fa73198e72",
+    "questions":[
+      {"label":"Стоимость операционных активов", "checks":[{"sheet":"Valuation output","cell":"B24","value":37517.53076531802}],"words":["актив","стоимост"]},
+      {"label":"Стоимость обыкновенной акции", "checks":[{"sheet":"Valuation output","cell":"B33","value":7.187840270062114}],"words":["акци","бумаг","share"]},
+      {"label":"Расхождение между компанией и описанием", "checks":[{"sheet":"Input sheet","cell":"B4","value":"Almarai"},{"sheet":"Stories to Numbers","cell":"A3","contains":"Amazon"}],"words":["amazon","амазон"]}
+    ]
+  },
+  "sam-ppa.xlsx": {
+    "url":"https://sam.nlr.gov/images/web_page_files/sam-cashflow-sample-ppa-single-owner-2022-11-21.xlsx",
+    "sha256":"2699819d51cee94845f8b6b34804838e11107b0422ceb3bbd7a038ccd93b98da",
+    "questions":[
+      {"label":"Цена по долгосрочному договору в первом году", "checks":[{"sheet":"Inputs","cell":"F9","value":4}], "words":["цен","тариф","price"]},
+      {"label":"Сумма заёмного финансирования", "checks":[{"sheet":"Inputs","cell":"F19","value":59906162.2984851}], "words":["долг","долгов","заём","заем","debt"]},
+      {"label":"Минимальное покрытие обслуживания долга", "checks":[{"sheet":"Inputs","cell":"F20","value":1.3}], "words":["покрыт","dscr","coverage"]}
+    ]
+  }
+}

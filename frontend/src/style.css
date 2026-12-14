@@ -12,6 +12,14 @@ h1{font-size:30px;letter-spacing:-.7px}
 .report-header{align-items:center;margin-bottom:24px}
 .report-header .eyebrow{margin-bottom:8px}
 .report-meta,.report-actions .secondary,.text-link{font-size:13px}
+.job-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 28px;
+  margin: 14px 0 0;
+}
+.job-metrics dt { color: #52675b; font-size: 12px; }
+.job-metrics dd { margin: 2px 0 0; color: #254e38; font-weight: 600; font-variant-numeric: tabular-nums; }
 .status{font-size:12px;padding:5px 9px}
 .report-tabs{position:sticky;top:0;z-index:5;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0;background:#f5f7f4f5;border:1px solid #dce4dd;border-radius:10px;margin:0 0 24px;box-shadow:0 3px 12px #20382b08;backdrop-filter:blur(12px)}
 .report-tabs button{min-height:55px;padding:12px 8px;margin:0;border-radius:8px;font-size:13px;border:0;border-bottom:3px solid transparent;color:#5a6e61;text-wrap:balance}
@@ -146,3 +154,73 @@ h1{font-size:30px;letter-spacing:-.7px}
 .unknown-effects {padding-top:1rem}
 .pptx-download {display:inline-flex;flex-direction:column;gap:.4rem;max-width:100%}
 .pptx-download .error {max-width:25rem;font-size:.85rem}
+
+.report-chat {
+  background: #fff;
+  border: 1px solid #dce5dd;
+  border-radius: 10px;
+  margin-bottom: 24px;
+}
+.report-chat h2 { margin: 0; font-size: 17px; letter-spacing: -.2px; }
+.report-chat h2 button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 16px 20px;
+  background: transparent;
+  color: #28533f;
+  border-radius: 10px;
+  text-align: left;
+  font-weight: 600;
+}
+.report-chat h2 button::after {
+  content: '';
+  height: 7px;
+  width: 7px;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: rotate(45deg);
+  margin: 0 4px 4px 12px;
+}
+.report-chat h2 button[aria-expanded=true]::after { transform: rotate(225deg); margin-bottom: -4px; }
+.chat-content { padding: 0 20px 18px; }
+.chat-history-heading { display: flex; gap: 8px 18px; flex-wrap: wrap; align-items: baseline; justify-content: space-between; }
+.chat-history-heading h3 { margin: 0; font-size: 14px; }
+.chat-history-heading button { padding: 4px 0; background: transparent; }
+.chat-empty, .chat-provider, .chat-content [role=status] { margin: 8px 0; font-size: 13px; color: #52675b; }
+.chat-turns { list-style: none; padding: 0; margin: 0; }
+.chat-turns li { border-bottom: 1px solid #e2e8e0; padding: 14px 0; }
+.chat-question, .chat-answer { white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-question { display: block; color: #234936; }
+.chat-answer { margin: 7px 0 0; }
+.chat-turns .evidence { margin-top: 10px; }
+.chat-content form { margin-top: 18px; }
+.chat-content label { display: block; margin-bottom: 5px; font-size: 14px; font-weight: 600; }
+.chat-content textarea {
+  display: block;
+  width: 100%;
+  resize: vertical;
+  padding: 9px 12px;
+  border: 1px solid #b8c8bc;
+  border-radius: 6px;
+  font: inherit;
+  color: inherit;
+}
+.chat-content textarea:focus-visible { outline: 3px solid #52a593; outline-offset: 2px; }
+.chat-content form .primary { margin-top: 4px; }
+
+.research-inputs {display:grid; gap:1rem; border:0; padding:0; margin:1rem 0}
+.research-inputs legend {font-weight:600; margin-bottom:.65rem}
+.research-inputs label {display:grid; gap:.35rem}
+.research-inputs small,.research-report small {color:var(--muted)}
+.research-inputs textarea {font:inherit; padding:.65rem; border:1px solid #b9c9c3; border-radius:.4rem; resize:vertical}
+.research-report .stage-body {margin-top:1.5rem}
+.research-finding {border-top:1px solid #d7e1dd; margin-top:1rem; padding-top:1rem}
+.research-finding .evidence a {overflow-wrap:anywhere}
+
+.path-table {overflow-x:auto}
+.path-table table {width:100%; border-collapse:collapse; text-align:left}
+.path-table th, .path-table td {vertical-align:top; padding:.55rem .7rem; border-bottom:1px solid #d7e1dd; overflow-wrap:anywhere}
+.path-table small, .path-table code {display:block}
+.path-table button {margin:0 .25rem .25rem 0}

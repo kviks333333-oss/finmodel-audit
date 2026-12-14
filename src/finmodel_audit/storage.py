@@ -74,6 +74,22 @@ class LocalStorage:
     def publish_reports(self, job_id: str) -> None:
         pass
 
+    def save_attachment(self, job_id: str, index: int, staged: Path) -> None:
+        dest = self.job_dir(job_id) / f"attachment-{int(index)}.xlsx"
+        with staged.open("rb") as source, dest.open("xb") as target:
+            shutil.copyfileobj(source, target)
+        dest.chmod(0o400)
+
+    def attachment_path(self, job_id: str, index: int, digest: str) -> Path:
+        path = self.job_dir(job_id) / f"attachment-{int(index)}.xlsx"
+        if path.is_symlink() or not path.is_file() or file_sha256(path) != digest:
+            raise StorageError("Приложение отсутствует или изменилось.")
+        return path
+
+    def attachments_for(self, job_id: str, assignment: dict) -> dict[str, Path]:
+        return {item["name"]: self.attachment_path(job_id, index, item["sha256"])
+                for index, item in enumerate(assignment["attachments"])}
+
     def report_path(self, job_id: str, format: str) -> Path:
         if format not in {"json", "html"}:
             raise ValueError("Unsupported report format")
@@ -137,6 +153,22 @@ class S3Storage(LocalStorage):
                 self.client.upload_file(str(path), self.bucket, self._key(job_id, f"report.{format}"))
         except Exception:
             raise StorageError("Не удалось сохранить отчёты в объектном хранилище.") from None
+
+    def save_attachment(self, job_id: str, index: int, staged: Path) -> None:
+        super().save_attachment(job_id, index, staged)
+        name = f"attachment-{int(index)}.xlsx"
+        try:
+            self.client.upload_file(str(self.job_dir(job_id) / name), self.bucket, self._key(job_id, name))
+        except Exception:
+            raise StorageError("Не удалось сохранить приложение в объектном хранилище.") from None
+
+    def attachment_path(self, job_id: str, index: int, digest: str) -> Path:
+        name = f"attachment-{int(index)}.xlsx"
+        path = self.job_dir(job_id) / name
+        if not path.exists():
+            self._download(job_id, name, path)
+            path.chmod(0o400)
+        return super().attachment_path(job_id, index, digest)
 
     def report_path(self, job_id: str, format: str) -> Path:
         if format not in {"json", "html"}:

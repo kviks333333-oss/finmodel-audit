@@ -38,10 +38,12 @@ def main(argv: list[str] | None = None) -> int:
     audit = sub.add_parser("audit", help="Локальная структурная проверка и JSON/HTML отчёт")
     audit.add_argument("workbook", type=Path)
     audit.add_argument("--output-dir", type=Path, default=Path("outputs/local_review"))
-    analyze = sub.add_parser("analyze", help="Четыре стадии анализа с инструментами и checkpoint")
+    analyze = sub.add_parser("analyze", help="Исследование финансовой модели с сохранением прогресса")
     analyze.add_argument("workbook", type=Path)
     analyze.add_argument("--output-dir", type=Path, default=Path("outputs/agent_review"))
     analyze.add_argument("--mode", choices=["gigachat", "local"], default="gigachat")
+    analyze.add_argument("--goal", default="", help="Вопрос для исследования с GigaChat")
+    analyze.add_argument("--attachment", action="append", type=Path, default=[], help="Дополнительная книга XLSX")
     analyze.add_argument("--no-resume", action="store_true")
     presentation = sub.add_parser("export-pptx", help="PowerPoint из сохранённого JSON без обращения к LLM")
     presentation.add_argument("report", type=Path)
@@ -78,8 +80,34 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({key: event[key] for key in ("event", "stage", "status", "progress", "tool")
                                   if key in event}, ensure_ascii=False), file=sys.stderr, flush=True)
             try:
-                report = run_analysis(args.workbook, args.output_dir, mode=args.mode,
-                                      resume=not args.no_resume, on_progress=progress)
+                if args.mode == "gigachat":
+                    from .autonomous import run_autonomous
+                    from .gigachat import GigaChatClient, GigaChatError, load_env_file
+                    from .providers import ProviderError
+                    from .storage import file_sha256
+                    load_env_file(os.environ.get("FINMODEL_ENV_FILE", ".env"))
+                    names = [p.name.casefold() for p in [args.workbook, *args.attachment]]
+                    if len(set(names)) != len(names):
+                        raise ValueError("Укажите разные имена исходных книг.")
+                    args.output_dir.parent.mkdir(parents=True, exist_ok=True)
+                    sources = {p.name: p for p in args.attachment}
+                    originals = {p: file_sha256(p) for p in [args.workbook, *args.attachment]}
+                    try:
+                        client = GigaChatClient(request_lock_dir=args.output_dir.parent.resolve())
+                        report = run_autonomous(args.workbook, args.output_dir, goal=args.goal, attachments=sources,
+                                                client=client, resume=not args.no_resume, on_progress=progress)
+                    except (GigaChatError, ProviderError) as exc:
+                        print(str(exc), file=sys.stderr)
+                        return 2
+                    if any(file_sha256(p) != digest for p, digest in originals.items()):
+                        raise ValueError("Книга изменилась во время исследования.")
+                    report.update(source=args.workbook.name, source_unchanged=True)
+                    _atomic_write(args.output_dir / "report.json", json.dumps(report, ensure_ascii=False, indent=2))
+                else:
+                    if args.goal or args.attachment:
+                        raise ValueError("Цель и дополнительные книги поддерживает режим gigachat.")
+                    report = run_analysis(args.workbook, args.output_dir, mode=args.mode,
+                                          resume=not args.no_resume, on_progress=progress)
                 _atomic_write(args.output_dir / "report.html", render_html(report))
                 if hashlib.sha256(args.workbook.read_bytes()).hexdigest() != report["source_sha256"]:
                     raise ValueError("Исходный файл изменился во время записи отчёта.")

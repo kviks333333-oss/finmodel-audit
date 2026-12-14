@@ -81,11 +81,6 @@ def build_slide_plan(report: dict) -> dict:
             raise ValueError("Report exceeds PowerPoint export size limit")
     except (TypeError, OverflowError):
         raise ValueError("Report is not a supported JSON object") from None
-    from .decision import build_decision_assessment
-    decision = build_decision_assessment(report)
-    view = build_presentation(report)
-    notices = []
-    groups = _stage_cards(report, notices)
     slides, omissions = [], []
     source = _text(report.get("display_filename") or report.get("source") or "Финансовая модель", 140)
     stages = {x.get("id"): x for x in _objects(report.get("stages"))}
@@ -114,6 +109,28 @@ def build_slide_plan(report: dict) -> dict:
             slides.append({"title": _text(title, 115) + suffix, "paragraphs": paragraphs,
                            "table": page, "chart": chart, "sources": list(sources or []), "note": note or "", "section": section})
 
+    if report.get("engine") == "deepagents":
+        research = report["research"]
+        add("Анализ финансовой модели", paragraphs=[source, research["purpose"],
+            ("Частичный отчёт" if research["completion"] == "partial" else "Опубликованный отчёт")
+            + f" · Редакция {research['revision']}"], section="overview")
+        for stage in report["stages"]:
+            add(stage["title"], paragraphs=[stage["summary"], *stage["limitations"][:2]], section=stage["id"])
+            for item in stage["observations"][:3]:
+                refs = [f"{ref.get('source','main')} · {ref['sheet']}!{ref['cell']}" for ref in item["evidence"]]
+                add(item["title"], paragraphs=[x for x in (item["detail"], item["impact"], item.get("limitation")) if x],
+                    sources=refs[:4], note="\n".join(refs + item["artifact_ids"]), section=stage["id"])
+            if len(stage["observations"]) > 3:
+                omissions.append(f"{stage['title']} · дополнительные выводы доступны в полном отчёте.")
+        if research["open_questions"]:
+            add("Открытые вопросы", paragraphs=research["open_questions"][:5], section="limitations")
+        return {"version": PPTX_VERSION, "style": deepcopy(STYLE), "source": source, "slides": slides, "omissions": omissions}
+
+    from .decision import build_decision_assessment
+    decision = build_decision_assessment(report)
+    view = build_presentation(report)
+    notices = []
+    groups = _stage_cards(report, notices)
     suitability = decision.get("suitability", {})
     add("Анализ финансовой модели", paragraphs=[source, "Расчёты, предпосылки, качество и финансовые показатели.",
         "Отчёт по сохранённым данным. Исходный Excel не изменён.",

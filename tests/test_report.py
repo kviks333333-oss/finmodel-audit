@@ -75,7 +75,7 @@ class AnalysisReportTests(unittest.TestCase):
         return {"schema_version": 2, "source": "model.xlsx", "stages": [
             {"id": "audit", "title": "Аудит расчётов", "summary": "Ранее сохранённый текст"},
             {"id": "business", "title": "Обзор бизнеса", "summary": "Описание бизнеса"}],
-            "facts": [{"stage_id": "business", "id": "profit", "source_sheet": "Sample financials",
+            "facts": [{"stage_id": "business", "id": "profit", "source_sheet": "FSs - POSI",
                        "value_cell": "U37", "value": 1234.5, "formula": "=U18-U30",
                        "metric_label": "Operating profit", "metric_cell": "E37", "metric_key": "operating_profit",
                        "period": 2029, "period_cell": "U8", "unit": "млн руб.", "unit_cell": "E9",
@@ -88,8 +88,8 @@ class AnalysisReportTests(unittest.TestCase):
         self.assertLess(html.index("Обзор бизнеса"), html.index("Operating profit"))
         self.assertEqual(html.count("Данные из модели ·"), 1)
         self.assertNotIn("Orphan card", html)
-        for expected in ("Operating profit", "2029", "Прогноз", "млн руб.", "Лист: Sample financials", "Контекст связан", "<th>Сохранённое значение</th>", "<th>Подпись единицы</th>",
-                         "Sample financials!U37", "Sample financials!E37", "Sample financials!U8", "Sample financials!E9", "Sample financials!U7"):
+        for expected in ("Operating profit", "2029", "Прогноз", "млн руб.", "Лист: FSs - POSI", "Контекст связан", "<th>Сохранённое значение</th>", "<th>Подпись единицы</th>",
+                         "FSs - POSI!U37", "FSs - POSI!E37", "FSs - POSI!U8", "FSs - POSI!E9", "FSs - POSI!U7"):
             self.assertIn(expected, html)
         self.assertNotIn("EBITDA", html)
 
@@ -120,7 +120,7 @@ class AnalysisReportTests(unittest.TestCase):
         report["facts"].append({**fact, "id": "missing", "value": None, "binding_status": "unsupported", "issues": []})
         html = render_html(report)
         for text in ("Период не определён", "Единица не определена", "Факт/прогноз не определён",
-                     "Неоднозначная связь", "Значение не поддерживается", "Нет сохранённого значения", "Sample financials!U9"):
+                     "Неоднозначная связь", "Значение не поддерживается", "Нет сохранённого значения", "FSs - POSI!U9"):
             self.assertIn(text, html)
         self.assertIn("<td>0<small", html)
         self.assertNotIn("2029", html)
